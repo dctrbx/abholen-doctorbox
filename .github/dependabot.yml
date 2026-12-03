@@ -1,5 +1,4 @@
 # Wöchentliche Abhängigkeits-Updates. Sicherheitsfixes kommen zusätzlich sofort.
-# Merge auf den Standard-Branch deployt automatisch auf Scalingo.
 version: 2
 updates:
   - package-ecosystem: npm
