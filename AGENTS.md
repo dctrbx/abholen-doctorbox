@@ -92,3 +92,17 @@ Font: **Geist** (via `next/font`, `geist`-Paket). Radius-Marke: `--radius-brand`
 - Tests/Kategorien kommen LIVE aus Shopify – Auswahl/Reihenfolge in
   `lib/shopify-catalog.ts` (`CURATED`) steuern, nicht hartkodieren.
 - Marken-Symbole stammen aus `public/brand-shapes.svg` → `components/Shapes.tsx`.
+
+## Ausgelieferter Code: keine internen Inhalte (seit 03.12.2026)
+
+Julian: „als regel; ab jetzt so was nicht mehr“. Ausgeliefert ist alles, was Browser, Apps oder Dritte sehen können: Browser-JS/CSS, HTML-Kommentare, Inline-Skripte, Source Maps, in Apps eingebettete Skripte und Assets, öffentliche Repos und öffentliche Konfiguration (`NEXT_PUBLIC_*`, `publicRuntimeConfig`).
+
+- **Keine internen Inhalte:**
+  - keine Namen mit Entscheidungszitaten
+  - keine Kunden- oder Apothekennamen, keine Vorfälle
+  - keine Audit-, Befund- oder Ticketnummern
+  - keine internen Preise und keine Strategie
+  - keine Beschreibung von Sicherheitslücken
+  - keine internen Hosts oder persönlichen Postfächer
+- **Keine Source Maps ausliefern.**
+- **Wohin Begründungen gehören:** in Commit-Nachrichten privater Repos, in Pläne oder in serverseitigen Code, der nicht ausgeliefert wird. In EJS nur `<%# … %>`.
