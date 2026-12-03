@@ -3,7 +3,7 @@ import { getCollectionHandles } from "@/lib/shopify-catalog";
 import { getSearchIndex } from "@/lib/shopify-search";
 import { LEGAL_SLUGS } from "@/lib/legal";
 
-const BASE = "https://abholen.doctorbox.eu";
+const BASE = "https://abholen.doctorbox.de";
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const now = new Date();

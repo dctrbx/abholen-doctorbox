@@ -5,7 +5,7 @@ import { CookieConsent } from "@/components/CookieConsent";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  metadataBase: new URL("https://abholen.doctorbox.eu"),
+  metadataBase: new URL("https://abholen.doctorbox.de"),
   title: {
     default: "DoctorBox – Heimtestkits in Berlin abholen",
     template: "%s · DoctorBox",

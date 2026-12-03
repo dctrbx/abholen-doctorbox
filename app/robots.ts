@@ -1,6 +1,6 @@
 import type { MetadataRoute } from "next";
 
-const BASE = "https://abholen.doctorbox.eu";
+const BASE = "https://abholen.doctorbox.de";
 
 export default function robots(): MetadataRoute.Robots {
   return {
