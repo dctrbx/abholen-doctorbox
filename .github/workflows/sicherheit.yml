@@ -1,0 +1,103 @@
+# Sicherheitsprüfungen nach der DoctorBox-Regel „Schwachstellen- und Bedrohungsmanagement“ (QM-Portal).
+# Pull Request: nur das Neue – Semgrep gegen den Stand vor dem Pull Request, Gitleaks über die Commits des Pull Requests.
+#   Hohe und kritische Befunde (Semgrep ERROR) und jeder gefundene Schlüssel lassen die Prüfung fehlschlagen.
+# Wöchentlich: ganzes Repository und ganze Git-Historie als Bericht (Artefakt, 90 Tage).
+# Abhängigkeiten prüft Dependabot. Keine KI, keine Lizenz.
+name: Sicherheit
+on:
+  pull_request:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sicherheit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+env:
+  SEMGREP_VERSION: "1.183.0"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  SEMGREP_SEND_METRICS: "off"
+  SEMGREP_ENABLE_VERSION_CHECK: "0"
+jobs:
+  pruefen:
+    name: Code und Schlüssel prüfen
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Werkzeuge installieren (feste Versionen, Prüfsumme)
+        run: |
+          python -m pip install --disable-pip-version-check --quiet "semgrep==${SEMGREP_VERSION}"
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          mkdir -p sicherheit-berichte
+      - name: Schlüssel im Code (Gitleaks)
+        id: schluessel
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -n "$BASE" ]; then RANGE="--log-opts=${BASE}..${HEAD}"; else RANGE=""; fi
+          "$RUNNER_TEMP/gitleaks" git $RANGE --redact --no-banner --exit-code 1 \
+            --report-format json --report-path sicherheit-berichte/gitleaks.json .
+      - name: Lücken im Code (Semgrep)
+        id: code
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          ARGS="--oss-only --metrics=off --disable-version-check --config p/default --json-output sicherheit-berichte/semgrep.json"
+          if [ -n "$BASE" ]; then
+            semgrep scan $ARGS --baseline-commit "$BASE" --severity ERROR --error .
+          else
+            semgrep scan $ARGS .
+          fi
+      - name: Ergebnis festhalten
+        if: always()
+        env:
+          SCHLUESSEL: ${{ steps.schluessel.outcome }}
+          CODE: ${{ steps.code.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          def lade(n):
+              p = pathlib.Path("sicherheit-berichte") / n
+              try: return json.loads(p.read_text() or "null")
+              except Exception: return None
+          g, s = lade("gitleaks.json") or [], lade("semgrep.json") or {}
+          res = s.get("results", []) if isinstance(s, dict) else []
+          stufen = {}
+          for r in res:
+              k = (r.get("extra") or {}).get("severity", "?"); stufen[k] = stufen.get(k, 0) + 1
+          zeilen = ["## Sicherheitsprüfung", "", f"- Schlüssel (Gitleaks): {len(g)} Fund(e), Prüfung {os.environ['SCHLUESSEL']}",
+                    f"- Code (Semgrep): {len(res)} Befund(e) {stufen}, Prüfung {os.environ['CODE']}"]
+          zeilen += [f"  - {r.get('check_id')} in {r.get('path')}:{(r.get('start') or {}).get('line')}" for r in res[:30]]
+          pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(zeilen) + "\n")
+          print("\n".join(zeilen))
+          PY
+      - name: Bericht aufbewahren
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sicherheit-${{ github.sha }}
+          path: sicherheit-berichte/
+          retention-days: 90
+          if-no-files-found: ignore
+      - name: Pull Request nur ohne neue Funde
+        if: always() && github.event_name == 'pull_request'
+        env:
+          SCHLUESSEL: ${{ steps.schluessel.outcome }}
+          CODE: ${{ steps.code.outcome }}
+        run: |
+          if [ "$SCHLUESSEL" != "success" ]; then echo "Im Pull Request steckt ein Schlüssel. Sofort ungültig machen und tauschen."; exit 1; fi
+          if [ "$CODE" != "success" ]; then echo "Semgrep meldet neue hohe oder kritische Befunde. Beheben oder begründet als Ausnahme festhalten."; exit 1; fi

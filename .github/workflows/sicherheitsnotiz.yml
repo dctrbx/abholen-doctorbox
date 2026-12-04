@@ -1,0 +1,44 @@
+# Pflichtprüfung: Jeder Pull Request enthält eine Sicherheitsprüfung zum aktuellen Stand (Regel ri-schwachstellen, QM-Portal).
+# Prüft nur, ob die Notiz vollständig ist und zum letzten Commit passt. Keine KI, keine Kosten.
+name: Sicherheitsnotiz
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  notiz:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sicherheitsnotiz prüfen
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          body, head = os.environ.get("BODY") or "", os.environ["HEAD"]
+          sec = body.split("## Sicherheitsprüfung", 1)
+          if len(sec) < 2:
+              sys.exit("Es fehlt der Abschnitt „## Sicherheitsprüfung“. Vorlage nutzen und /security-review ausführen.")
+          text = re.sub(r"<!--.*?-->", "", sec[1], flags=re.S)
+          def feld(name):
+              m = re.search(rf"^{name}:[ \t]*(\S.*)$", text, flags=re.M)
+              return m.group(1).strip() if m else ""
+          sha, modell, ergebnis = feld("Geprüfter Commit"), feld("Modell"), feld("Ergebnis")
+          fehler = []
+          if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+              fehler.append("„Geprüfter Commit“ fehlt oder ist kein Commit-Hash.")
+          elif not head.startswith(sha):
+              fehler.append(f"Geprüft wurde {sha}, der aktuelle Stand ist {head[:12]}. Nach dem letzten Commit bitte erneut prüfen.")
+          if not modell:
+              fehler.append("„Modell“ fehlt.")
+          if not ergebnis or "/" in ergebnis:
+              fehler.append("„Ergebnis“ fehlt (keine Befunde, Befunde behoben oder Befunde offen).")
+          if ergebnis.lower().startswith("befunde offen") and not feld("Befunde"):
+              fehler.append("Bei offenen Befunden bitte unter „Befunde“ die Issues nennen.")
+          if fehler:
+              sys.exit("\n".join(fehler))
+          print(f"Sicherheitsprüfung vorhanden: Commit {sha}, Modell {modell}, Ergebnis {ergebnis}")
+          PY
