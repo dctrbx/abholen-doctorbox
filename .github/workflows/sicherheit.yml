@@ -30,74 +30,127 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Werkzeuge installieren (feste Versionen, Prüfsumme)
         run: |
-          python -m pip install --disable-pip-version-check --quiet "semgrep==${SEMGREP_VERSION}"
+          python -I -m pip install --disable-pip-version-check --quiet "semgrep==${SEMGREP_VERSION}"
           curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
-          mkdir -p sicherheit-berichte
+          mkdir "$RUNNER_TEMP/scanner-rohdaten"
       - name: Schlüssel im Code (Gitleaks)
         id: schluessel
-        continue-on-error: true
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [ -n "$BASE" ]; then RANGE="--log-opts=${BASE}..${HEAD}"; else RANGE=""; fi
-          "$RUNNER_TEMP/gitleaks" git $RANGE --redact --no-banner --exit-code 1 \
-            --report-format json --report-path sicherheit-berichte/gitleaks.json .
+          range="--all"
+          if [[ -n "$BASE" ]]; then range="${BASE}..${HEAD}"; fi
+          rc=0
+          "$RUNNER_TEMP/gitleaks" git "--log-opts=$range" --redact --no-banner --exit-code 10 \
+            --report-format json --report-path "$RUNNER_TEMP/scanner-rohdaten/gitleaks.json" . >/dev/null 2>&1 || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
       - name: Lücken im Code (Semgrep)
         id: code
-        continue-on-error: true
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          ARGS="--oss-only --metrics=off --disable-version-check --config p/default --json-output sicherheit-berichte/semgrep.json"
-          if [ -n "$BASE" ]; then
-            semgrep scan $ARGS --baseline-commit "$BASE" --severity ERROR --error .
-          else
-            semgrep scan $ARGS .
-          fi
+          args=(--oss-only --metrics=off --disable-version-check --config p/default --error)
+          if [[ -n "$BASE" ]]; then args+=(--baseline-commit "$BASE" --severity ERROR); fi
+          rc=0
+          semgrep scan "${args[@]}" --json-output "$RUNNER_TEMP/scanner-rohdaten/semgrep.json" . >/dev/null 2>&1 || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
       - name: Ergebnis festhalten
         if: always()
         env:
-          SCHLUESSEL: ${{ steps.schluessel.outcome }}
-          CODE: ${{ steps.code.outcome }}
+          SCHLUESSEL_RC: ${{ steps.schluessel.outputs.rc }}
+          CODE_RC: ${{ steps.code.outputs.rc }}
         run: |
-          python3 - <<'PY'
-          import json, os, pathlib
-          def lade(n):
-              p = pathlib.Path("sicherheit-berichte") / n
-              try: return json.loads(p.read_text() or "null")
-              except Exception: return None
-          g, s = lade("gitleaks.json") or [], lade("semgrep.json") or {}
-          res = s.get("results", []) if isinstance(s, dict) else []
-          stufen = {}
-          for r in res:
-              k = (r.get("extra") or {}).get("severity", "?"); stufen[k] = stufen.get(k, 0) + 1
-          zeilen = ["## Sicherheitsprüfung", "", f"- Schlüssel (Gitleaks): {len(g)} Fund(e), Prüfung {os.environ['SCHLUESSEL']}",
-                    f"- Code (Semgrep): {len(res)} Befund(e) {stufen}, Prüfung {os.environ['CODE']}"]
-          zeilen += [f"  - {r.get('check_id')} in {r.get('path')}:{(r.get('start') or {}).get('line')}" for r in res[:30]]
-          pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(zeilen) + "\n")
+          python3 -I - <<'PY'
+          import html, json, os, sys
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          quelle = temp / "scanner-rohdaten"
+          ziel = temp / "sicherheit-berichte"
+          ziel.mkdir(exist_ok=True)
+          pr = os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+
+          def auswerten(name, rc, treffercode):
+              def fehler(grund):
+                  return {"status": "nicht auswertbar", "grund": grund, "exitcode": rc or None}
+
+              if rc not in {"0", treffercode}:
+                  return fehler("Werkzeug nicht vollständig gelaufen")
+              try:
+                  daten = json.loads((quelle / f"{name}.json").read_text())
+                  if name == "gitleaks":
+                      liste = daten
+                      regel, datei, zeile = "RuleID", "File", "StartLine"
+                  else:
+                      if not isinstance(daten, dict) or daten["errors"] != []:
+                          return fehler("Semgrep meldet eine unvollständige Prüfung")
+                      liste = daten["results"]
+                      regel, datei, zeile = "check_id", "path", "start"
+                  if not isinstance(liste, list):
+                      raise ValueError
+                  fundstellen = []
+                  for eintrag in liste:
+                      nummer = eintrag[zeile] if name == "gitleaks" else eintrag[zeile]["line"]
+                      if not isinstance(nummer, int) or nummer < 1:
+                          raise ValueError
+                      if not all(isinstance(eintrag[k], str) and eintrag[k] for k in (regel, datei)):
+                          raise ValueError
+                      fund = {"regel": eintrag[regel], "datei": eintrag[datei], "zeile": nummer}
+                      if name == "semgrep":
+                          schwere = eintrag["extra"]["severity"]
+                          if schwere not in {"ERROR", "WARNING", "INFO", "EXPERIMENT", "INVENTORY", "CRITICAL", "HIGH", "MEDIUM", "LOW"}:
+                              raise ValueError
+                          fund["schwere"] = schwere
+                      fundstellen.append(fund)
+                  if bool(fundstellen) != (rc == treffercode):
+                      return fehler("Rückgabecode und Bericht widersprechen sich")
+              except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+                  return fehler("Bericht fehlt oder hat ein ungültiges Format")
+              return {"status": "Treffer" if fundstellen else "ohne Treffer", "fundstellen": fundstellen}
+
+          ergebnisse = {
+              "gitleaks": auswerten("gitleaks", os.environ["SCHLUESSEL_RC"], "10"),
+              "semgrep": auswerten("semgrep", os.environ["CODE_RC"], "1"),
+          }
+          (ziel / "ergebnis.json").write_text(json.dumps(ergebnisse, ensure_ascii=False, indent=2) + "\n")
+          zeilen = ["## Technische Sicherheitsprüfung", ""]
+          gesperrt = False
+          for name, bericht in ergebnisse.items():
+              if bericht["status"] == "nicht auswertbar":
+                  grund = bericht["grund"]
+                  rc = bericht["exitcode"] or "kein Rückgabecode"
+                  zeilen.append(f"- {name}: nicht auswertbar ({grund}, {rc}).")
+                  gesperrt = True
+              else:
+                  anzahl = len(bericht["fundstellen"])
+                  zeilen.append(f"- {name}: {bericht['status']} ({anzahl}).")
+                  if pr and anzahl:
+                      gesperrt = True
           print("\n".join(zeilen))
+          # Nur Fundstellen zum Review zeigen. Treffertext und Quellcode bleiben außerhalb von Logs und Artefakten.
+          if pr:
+              for name, bericht in ergebnisse.items():
+                  for fund in bericht.get("fundstellen", [])[:30]:
+                      ort = f"{fund['datei']}:{fund['zeile']} ({fund['regel']})"
+                      ort = html.escape(" ".join(ort.splitlines()))
+                      zeilen.append(f"- {name}: <code>{ort}</code>")
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(zeilen) + "\n")
+          sys.exit(1 if gesperrt else 0)
           PY
       - name: Bericht aufbewahren
         if: always() && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sicherheit-${{ github.sha }}
-          path: sicherheit-berichte/
+          path: ${{ runner.temp }}/sicherheit-berichte/ergebnis.json
           retention-days: 90
-          if-no-files-found: ignore
-      - name: Pull Request nur ohne neue Funde
-        if: always() && github.event_name == 'pull_request'
-        env:
-          SCHLUESSEL: ${{ steps.schluessel.outcome }}
-          CODE: ${{ steps.code.outcome }}
-        run: |
-          if [ "$SCHLUESSEL" != "success" ]; then echo "Im Pull Request steckt ein Schlüssel. Sofort ungültig machen und tauschen."; exit 1; fi
-          if [ "$CODE" != "success" ]; then echo "Semgrep meldet neue hohe oder kritische Befunde. Beheben oder begründet als Ausnahme festhalten."; exit 1; fi
+          if-no-files-found: error
