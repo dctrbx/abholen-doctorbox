@@ -1,0 +1,131 @@
+# Prüft die formale Vollständigkeit des PR-Nachweises nach ri-schwachstellen (Klassen A bis C).
+# Der Job liest das GitHub-Ereignis. Er führt keinen Code aus dem Pull Request aus.
+name: Sicherheitsnotiz
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+permissions:
+  issues: read
+jobs:
+  notiz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sicherheitsnotiz prüfen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, subprocess, sys
+          from datetime import date, datetime
+          from pathlib import Path
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          pr = event["pull_request"]
+          repo = event["repository"]["full_name"]
+          head = pr["head"]["sha"]
+          branch = pr["head"]["ref"]
+          if not repo or not branch:
+              sys.exit("Repository oder Branch fehlt im Pull-Request-Ereignis.")
+
+          body = re.sub(r"<!--.*?(?:-->|\Z)", "", pr.get("body") or "", flags=re.S)
+          zeilen = []
+          fence = ""
+          for line in body.splitlines():
+              marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+              if fence:
+                  if marker and marker[1].startswith(fence) and not marker[2].strip():
+                      fence = ""
+              elif marker:
+                  fence = marker[1]
+              else:
+                  zeilen.append(line)
+          abschnitte = re.split(r"^ {0,3}##[ \t]+Sicherheitsprüfung[ \t]*#*[ \t]*$", "\n".join(zeilen), flags=re.M)
+          if len(abschnitte) != 2:
+              sys.exit("Genau einen Abschnitt „## Sicherheitsprüfung“ mit der Prüfung zum aktuellen Commit ergänzen.")
+          abschnitt = re.split(r"^ {0,3}#{1,2}(?:[ \t]|$)", abschnitte[1], maxsplit=1, flags=re.M)[0]
+          felder = {}
+          fehler = []
+          for zeile in abschnitt.splitlines():
+              m = re.fullmatch(r"(?:[-*] )?([^:\n]{1,60}):[ \t]*(.*)", zeile.strip())
+              if m:
+                  felder.setdefault(m[1].casefold(), []).append(m[2].strip())
+
+          def feld(name, *alias, erforderlich=True):
+              werte = [wert for label in (name, *alias) for wert in felder.get(label.casefold(), [])]
+              if len(werte) > 1:
+                  fehler.append(f"„{name}“ mehrfach angegeben.")
+                  return ""
+              wert = werte[0] if werte else ""
+              if re.fullmatch(r"(?:[-–—?.…]+|<.*>|\[(?!\[)[^\]]+\]|TODO.*|TBD|offen|ausstehend|unbekannt|n/?a|nicht geprüft)", wert, re.I):
+                  wert = ""
+              if erforderlich and not wert:
+                  fehler.append(f"„{name}“ fehlt oder enthält einen Platzhalter.")
+              return wert
+
+          sha = feld("Geprüfter Commit", "Commit")
+          if not re.fullmatch(r"[a-fA-F0-9]{7,40}", sha) or not head.startswith(sha.lower()):
+              fehler.append("„Geprüfter Commit“ muss den aktuellen Head-Commit bezeichnen.")
+          feld("Modell", "Modellkennung")
+          tiefe = feld("Prüftiefe", "Analysetiefe").casefold()
+          if tiefe in {"nicht einstellbar", "nicht wählbar", "fest", "fixed"}:
+              feld("Eignungsnachweis")
+          elif tiefe not in {"hoch", "high", "sehr hoch", "extra high", "xhigh", "max", "maximum", "maximal", "ultra"}:
+              fehler.append("„Prüftiefe“ muss hoch oder höher sein. Bei fester Tiefe „nicht einstellbar“ und Eignungsnachweis angeben.")
+          datum = feld("Datum", "Prüfdatum")
+          try:
+              prueftag = datetime.strptime(datum, "%d.%m.%Y").date() if "." in datum else date.fromisoformat(datum)
+              if prueftag > date.today():
+                  raise ValueError
+          except ValueError:
+              fehler.append("Ein gültiges, bereits erreichtes Prüfdatum angeben (JJJJ-MM-TT oder TT.MM.JJJJ).")
+          if not re.fullmatch(r"(?:Klasse\s+)?[ABC]", feld("Datenklasse"), flags=re.I):
+              fehler.append("Die zutreffende Datenklasse A, B oder C angeben.")
+          feld("Verantwortlich", "Verantwortliche Person", "Auftraggeber")
+          feld("Werkzeug", "Ausführendes Werkzeug")
+          anweisung = feld("Prüfanweisung", "Fundstelle der Prüfanweisung")
+          if anweisung and not re.search(r"/|\[\[.+?\]\]|[^\s]+\.(?:md|pdf|docx)\b", anweisung, re.I):
+              fehler.append("Für die Prüfanweisung eine auffindbare Datei, Portalreferenz oder URL angeben.")
+          feld("Prompt-Version", "Version der Prüfanweisung")
+          feld("Prüfumfang")
+          feld("Offene Vorbefunde", "Vorbefunde")
+          feld("Grenzen", "Prüfgrenzen")
+          ergebnis = feld("Ergebnis").casefold()
+          offen = ergebnis in {"befunde offen", "befunde offen (siehe unten)"}
+          if not offen and ergebnis not in {"keine befunde", "befunde behoben"}:
+              fehler.append("„Ergebnis“ muss „keine Befunde“, „Befunde behoben“ oder „Befunde offen“ lauten.")
+
+          if offen:
+              befunde = feld("Befunde")
+              slug = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+              # Lokale Nummern und explizite Verweise auf github.com unterstützen.
+              muster = rf"https://github\.com/({slug})/issues/([1-9]\d*)\b|(?<![\w/.-])({slug})#([1-9]\d*)\b|(?<![\w/.-])#([1-9]\d*)\b"
+              verweise = set()
+              for m in re.finditer(muster, befunde):
+                  ziel = m[1] or m[3] or repo
+                  if any(teil in {".", ".."} for teil in ziel.split("/")):
+                      fehler.append("Ungültiges Repository im Befundverweis.")
+                  else:
+                      verweise.add((ziel, m[2] or m[4] or m[5]))
+              if not verweise:
+                  fehler.append("Offene Befunde unter „Befunde“ als GitHub-Issue mit Label „sicherheit“ referenzieren.")
+              if not fehler:
+                  for ziel, nummer in sorted(verweise):
+                      antwort = subprocess.run(
+                          ["gh", "api", f"repos/{ziel}/issues/{nummer}", "--jq",
+                           '{status:.state, pr:has("pull_request"), labels:[.labels[].name]}'],
+                          capture_output=True, text=True)
+                      if antwort.returncode:
+                          fehler.append("Ein referenziertes Issue ist für den Workflow nicht lesbar oder nicht vorhanden.")
+                          break
+                      try:
+                          issue = json.loads(antwort.stdout)
+                          gueltig = issue["status"] == "open" and issue["pr"] is False and "sicherheit" in issue["labels"]
+                      except (KeyError, TypeError, ValueError):
+                          gueltig = False
+                      if not gueltig:
+                          fehler.append("Jeder offene Befund braucht ein offenes Issue mit Label „sicherheit“.")
+                          break
+          if fehler:
+              sys.exit("\n".join(fehler))
+          print(f"Formale Sicherheitsnotiz zum aktuellen Commit {head[:12]} vollständig. Fachliche Freigabe erfolgt gesondert.")
+          PY
